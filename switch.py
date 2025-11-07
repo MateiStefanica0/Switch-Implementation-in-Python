@@ -6,6 +6,13 @@ import threading
 import time
 from wrapper import recv_from_any_link, send_to_link, get_switch_mac, get_interface_name
 
+MAC_Table = {} # CAM table is a dict
+# mac -> [port, vlan_id]
+
+TPID = 0x8200
+
+
+
 def parse_ethernet_header(data):
     # Unpack the header fields from the byte array
     #dest_mac, src_mac, ethertype = struct.unpack('!6s6sH', data[:14])
@@ -42,12 +49,185 @@ def function_on_different_thread():
     while True:
         time.sleep(1)
 
+def is_unicast(mac):
+    # instead of converting it to binary, i only have to check if the last bit of the 
+    # first byte is 1, aka the second character of the first byte is one of {1, 3, 5, 7, 9, b, d, f}
+    odd_bytes = ['1', '3', '5', '7', '9', 'b', 'd', 'f']
+    if mac != "ff:ff:ff:ff:ff:ff" and not mac[1] in odd_bytes:
+        return True
+    return False
+
+def is_trunk(interface_name):
+    if interface_name[0:2] == "rr":
+        return True
+    else:
+        return False
+
+def calculate_vid_extension(mac):
+    chars = mac.replace(':', "")
+    sum = 0
+    for char in chars:
+        sum += int(char, 16) # base 16
+    return sum & 0xf
+
+def add_dot1q(old_data, vid, src_mac):
+    new_data = bytearray()
+    TCI = ((calculate_vid_extension(src_mac) & 0xF) << 12) | (vid & 0xFFF)
+
+    return bytes(new_data + old_data[0:12] + TPID.to_bytes(2, 'big') + TCI.to_bytes(2, 'big') + old_data[12:])
+
+def remove_dot1q(old_data, src_mac):
+    new_data = old_data[0:12] + old_data[16:]
+    control_extension = calculate_vid_extension(src_mac)
+    frame_extension = (int.from_bytes(old_data[14:16], 'big') >> 12) & 0xF
+    return control_extension == frame_extension, bytes(new_data)
+    # also check wether the extension is right
+
+def prepare_frame(frame, length, is_recv_interface_trunk, is_send_interface_trunk, vlan_id, src_mac, dest_mac, check_extension):
+    if not is_recv_interface_trunk and not is_send_interface_trunk:
+        # accesss -> access
+        print('a -> a , l-am lasat la fel')
+        return frame, len(frame)
+    elif not is_recv_interface_trunk and is_send_interface_trunk:
+        # i have to add the .1q tag
+        frame = add_dot1q(frame, vlan_id, src_mac)
+        print('a -> t, am pus')
+        return frame, len(frame)
+
+    elif is_recv_interface_trunk and not is_send_interface_trunk:
+        # i have to remove the .1q tag
+        # i also have to check the control sum
+        is_extension_right, new_frame = remove_dot1q(frame, dest_mac)
+        print('t -> a, am scos')
+
+        if check_extension and not is_extension_right:
+            return None, 0
+        
+        return new_frame, len(new_frame)
+
+    else:
+        # recv from trunk, sent to trunk
+        print('t -> t, am lasat la fel')
+        return frame, len(frame)
+
+def find_valid_interfaces(switch_id, vlan_id):
+        interfaces = []
+        file = f"./configs/switch{switch_id}.cfg"
+        with open(file) as f:
+            lines = []
+            for line in f.readlines():
+                line = line.strip()
+                if line:
+                    lines.append(line)
+            # am toate liniile
+            # trebuie sa iterez prin ele si sa le caut pe cele care au vlan-ul = vlan_id sau care sunt TRUNK
+            for line in lines[1:]:
+                words = line.split()
+                if words[0].startswith('rr'):
+                    # trunk
+                    interfaces.append((words[0], 't'))
+                else:
+                    if int(words[1]) == vlan_id:
+                        interfaces.append((words[0], 'a'))
+        return interfaces
+
+# TASK 1
+def forward(dest_mac, src_mac, interface, length, frame, vlan_id, num_interfaces, switch_id):
+    MAC_Table[src_mac] = [interface, vlan_id]
+
+    # i have to check the type of interfaces 
+    
+    is_recv_interface_trunk = is_trunk(get_interface_name(interface))
+    print('interfata era trunk?', is_recv_interface_trunk)
+    # check if it is unicast
+    if is_unicast(dest_mac):
+        print('adresa unicast')
+        if dest_mac in MAC_Table:
+            # sending to known unicast
+            print('stiu adresa unicast')
+            port_dest, vlan_dest = MAC_Table[dest_mac]
+            print('trimit pe vlan', vlan_dest)
+            if vlan_dest != vlan_id:
+                print("nu sunt in acelasi vlan")
+                return
+            is_send_interface_trunk = is_trunk(get_interface_name(MAC_Table[dest_mac][0]))
+            print('interfata dest e trunk?', is_send_interface_trunk)
+
+            # i have to check if src and dst are in the same vlan
+
+
+            frame, length = prepare_frame(frame, length, is_recv_interface_trunk, is_send_interface_trunk, vlan_id, src_mac, dest_mac, True)
+            print('done preparing')
+            if frame == None:
+                # the frame didn't pass the extension test
+                return
+
+            send_to_link(MAC_Table[dest_mac][0], length, frame)
+            print('sent')
+        else:
+            # Unknown unicast: try to look in the config file for allowed VLANs
+            print('unknown unicast, looking in config')
+            interfaces = find_valid_interfaces(switch_id, vlan_id)
+
+            # trimitem frame-ul pe toate interfetele valide
+            for o in range(num_interfaces):
+                if o == interface:
+                    continue  # nu trimitem pe portul de recepție
+
+                # caut sa vad daca interfata asta e valida
+                ok = False
+                for i in range(len(interfaces)):
+                    if get_interface_name(o) == interfaces[i][0]:
+                        ok = True
+                        if interfaces[i][1] == 't':
+                            is_send_interface_trunk = True
+                        else:
+                            is_send_interface_trunk = False
+                if ok:
+                    # interfata e valida
+                    new_frame, new_length = prepare_frame(frame, length, is_recv_interface_trunk, is_send_interface_trunk, vlan_id, src_mac, dest_mac, False)
+                    if new_frame is not None:
+                        send_to_link(o, new_length, new_frame)
+
+
+    else:  # broadcast / multicast / necunoscut
+        print('nu e unicast, broadcast/multicast')
+        print('vlan id', vlan_id)
+
+        interfaces = find_valid_interfaces(switch_id, vlan_id)
+
+        # trimitem frame-ul pe toate interfetele valide
+        for o in range(num_interfaces):
+            if o == interface:
+                continue  # nu trimitem pe portul de recepție
+
+            # caut sa vad daca interfata asta e valida
+            ok = False
+            for i in range(len(interfaces)):
+                if get_interface_name(o) == interfaces[i][0]:
+                    ok = True
+                    if interfaces[i][1] == 't':
+                        is_send_interface_trunk = True
+                    else:
+                        is_send_interface_trunk = False
+            if ok:
+                # interfata e valida
+                new_frame, new_length = prepare_frame(frame, length, is_recv_interface_trunk, is_send_interface_trunk, vlan_id, src_mac, dest_mac, False)
+                if new_frame is not None:
+                    send_to_link(o, new_length, new_frame)
+                    print(f'Sent broadcast to port {o}')
+
+
+
+
+
 def main():
     # init returns the max interface number. Our interfaces
     # are 0, 1, 2, ..., init_ret value + 1
     switch_id = sys.argv[1]
 
     num_interfaces = wrapper.init(sys.argv[2:])
+    
     interfaces = range(0, num_interfaces)
 
     print("# Starting switch with id {}".format(switch_id), flush=True)
@@ -85,6 +265,27 @@ def main():
         print("Received frame of size {} on interface {}".format(length, interface), flush=True)
 
         # TODO: Implement forwarding with learning
+
+        # first, add the vlan
+
+        if vlan_id == -1:
+            file = "./configs/switch" + str(switch_id) + ".cfg"
+            with open(file) as f:
+                lines = []
+                for line in f.readlines():
+                    line = line.strip()
+                    if line:
+                        lines.append(line)
+                name = get_interface_name(interface)
+                for line in lines[1:]: # ignore the forst line
+                    words = line.split(' ')
+                    if name == words[0]:
+                        vlan_id = int(words[1])
+
+
+
+        print('am primit din vlan', vlan_id)
+        forward(dest_mac, src_mac, interface, length, data, vlan_id, num_interfaces, switch_id)
         # TODO: Implement VLAN support
         # TODO: Implement STP support
 
